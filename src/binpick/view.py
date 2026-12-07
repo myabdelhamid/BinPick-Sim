@@ -1,4 +1,5 @@
-"""Interactive viewer for a settled scene. On macOS run with: uv run mjpython -m binpick.view --seed N"""
+"""Interactive viewer for a settled scene. Run with: uv run python -m binpick.view --seed N (plain python: the blocking
+viewer fails under mjpython, which is only for launch_passive)."""
 
 from __future__ import annotations
 

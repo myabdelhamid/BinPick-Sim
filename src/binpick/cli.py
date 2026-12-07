@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -94,6 +95,63 @@ class _VideoRecorder:
         self.renderer.close()
 
 
+SPACE = 32  # GLFW key code
+
+
+class WindowClosed(Exception):
+    """The live viewer window was closed: stop the run."""
+
+
+def _launch_passive(model, data, **kw):
+    import mujoco.viewer
+
+    return mujoco.viewer.launch_passive(model, data, **kw)
+
+
+class _LiveViewer:
+    """Draws the run in a MuJoCo window as it happens, paced to sim time (speed 1 = real time). It only reads the sim;
+    dragging a part in the window (Ctrl + right mouse) does push it, and that changes the run."""
+
+    def __init__(self, scene, speed: float = 1.0, fps: int = 60, launch=None, clock=time.monotonic, sleep=None):
+        self.paused = False
+        self.handle = (launch or _launch_passive)(scene.model, scene.data, show_left_ui=False, show_right_ui=False,
+                                                  key_callback=self._key)
+        self.speed, self.fps, self.clock, self.sleep = speed, fps, clock, sleep or time.sleep
+        self.t0, self.wall0, self.next_t = scene.data.time, clock(), scene.data.time
+
+    def _key(self, keycode: int) -> None:
+        if keycode == SPACE:
+            self.paused = not self.paused
+
+    def __call__(self, scene, phase: str, pressure_kpa: float, status: str) -> None:
+        if scene.data.time + 1e-9 < self.next_t:
+            return
+        self.next_t += 1.0 / self.fps
+        if not self.handle.is_running():
+            raise WindowClosed
+        wait = self.wall0 + (scene.data.time - self.t0) / self.speed - self.clock()
+        if wait > 0:
+            self.sleep(wait)
+        texts = [(None, None, f"{status}\nphase {phase}", f"t = {scene.data.time:.2f} s\nvacuum {pressure_kpa:.1f} kPa")]
+        if self.paused:  # hold the sim here; keep drawing so the camera can still be moved
+            t_pause = self.clock()
+            self.handle.set_texts([(None, None, f"PAUSED (Space to resume)\n{texts[0][2]}", texts[0][3])])
+            while self.paused:
+                if not self.handle.is_running():
+                    raise WindowClosed
+                self.handle.sync()
+                self.sleep(0.02)
+            self.wall0 += self.clock() - t_pause  # don't rush to catch up afterwards
+        self.handle.set_texts(texts)
+        self.handle.sync()
+
+    def hold(self) -> None:
+        """Keep the window open on the final state until the user closes it."""
+        while self.handle.is_running():
+            self.sleep(0.05)
+            self.handle.sync()
+
+
 def demo_main(argv: list[str] | None = None) -> int:
     """M2 demo: pick parts from their known poses, place them in the tray, log and optionally film it."""
     from binpick.planning.oracle import oracle_targets
@@ -155,6 +213,8 @@ def run_main(argv: list[str] | None = None) -> int:
     ap.add_argument("--planner", choices=PLANNERS, default="rules")
     ap.add_argument("--max-attempts", type=int, default=None)
     ap.add_argument("--video", action="store_true", help="write run.mp4 from the overview camera")
+    ap.add_argument("--live", action="store_true", help="watch the run in a window (macOS: start it with mjpython, see README)")
+    ap.add_argument("--speed", type=float, default=1.0, help="live window speed: 1 = real time, 2 = twice as fast")
     ap.add_argument("--config", default=None)
     ap.add_argument("--out", default="outputs")
     args = ap.parse_args(argv)
@@ -164,15 +224,31 @@ def run_main(argv: list[str] | None = None) -> int:
     scene, _ = make_settled_scene(cfg, seed)
     out = Path(args.out) / f"run_seed{seed}_{args.planner}"
     out.mkdir(parents=True, exist_ok=True)
+    live = None
+    if args.live:
+        try:
+            live = _LiveViewer(scene, speed=args.speed)
+        except RuntimeError as e:
+            if "mjpython" not in str(e):
+                raise
+            print(f"--live needs mjpython on macOS. Run: uv run mjpython -m binpick.live --seed {seed}", file=sys.stderr)
+            return 2
     rec = _VideoRecorder(scene, out / "run.mp4") if args.video else None
 
-    def film(s, ph, sup):
+    def watch(s, ph, sup):
         ok = sum(r.outcome == "success" for r in sup.records)
-        rec.status = f"{args.planner}: attempt {len(sup.records)}, {ok} placed"
-        rec(s, ph, sup.cup.pressure_display_kpa())
+        status = f"{args.planner}: attempt {len(sup.records)}, {ok} placed"
+        if rec:
+            rec.status = status
+            rec(s, ph, sup.cup.pressure_display_kpa())
+        if live:
+            live(s, ph, sup.cup.pressure_display_kpa(), status)
 
     try:
-        res = run_bin(scene, args.planner, seed, max_attempts=args.max_attempts, observer=film if rec else None)
+        res = run_bin(scene, args.planner, seed, max_attempts=args.max_attempts, observer=watch if (rec or live) else None)
+    except WindowClosed:
+        print("window closed: run stopped, nothing written")
+        return 0
     finally:
         if rec:
             rec.close()
@@ -184,6 +260,9 @@ def run_main(argv: list[str] | None = None) -> int:
               f"{'' if r.outcome == 'success' else ' (' + r.reason + ')'}  slot={r.slot}  cycle={r.cycle_time_s:.2f}s")
     print(f"{res.planner}, seed {seed}: {res.placed}/{len(scene.parts)} placed in {len(res.records)} attempts, "
           f"{res.shakes} shakes, stopped: {res.stop}; wrote {out}")
+    if live:
+        print("close the window to exit", flush=True)
+        live.hold()
     return 0
 
 

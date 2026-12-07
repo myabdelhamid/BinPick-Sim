@@ -56,8 +56,13 @@ uv run python scripts/demo_video.py              # redraw docs/demo.mp4 (about 5
 ```bash
 uv run binpick-run --seed 1240 --planner rules --video     # empty one bin, film it: outputs/run_seed1240_rules/
 uv run binpick-scene --seed 1000                           # images of a settled bin: outputs/scene_seed1000/
-uv run mjpython -m binpick.view --seed 1000                # interactive viewer (macOS)
+uv run python -m binpick.view --seed 1000                  # interactive viewer of a settled bin (plain python, not mjpython)
+uv run mjpython -m binpick.live --seed 1240                # watch the robot empty a bin, live (macOS needs mjpython here)
 ```
+
+The live window runs at real time; press Space to pause and resume, add `--speed 3` to go faster, `--planner random` for the baseline, `--max-attempts N` to stop
+early. Closing the window stops the run and writes nothing. It only watches, so results are the same as without it, unless you
+drag a part in the window (Ctrl + right mouse), which pushes it. On Linux use `uv run binpick-run --live --seed 1240`.
 
 Use seeds 1000 and up for anything but the benchmark.
 
