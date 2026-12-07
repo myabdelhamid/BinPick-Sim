@@ -97,16 +97,28 @@ class CamerasConfig:
     bin_height_above_rim: float
     tray_fovy: float
     tray_height: float
+    depth_sigma: float
+    sigma_distance: float
+    dropout: float
+    edge_jump: float
+    edge_dropout: float
 
     def __post_init__(self):
-        _positive(self, *(f.name for f in fields(self)))
+        noise = ("depth_sigma", "dropout", "edge_dropout")  # 0 turns each one off
+        _positive(self, *(f.name for f in fields(self) if f.name not in noise))
+        for name in noise:
+            if not 0 <= getattr(self, name) < 1:
+                raise ValueError(f"{name}: must be in [0, 1)")
 
 
 @dataclass(frozen=True)
 class ShakerConfig:
     amplitude: float
     freq_hz: float
+    hard_amplitude: float
+    hard_freq_hz: float
     duration_s: float
+    settle_s: float
 
     def __post_init__(self):
         _positive(self, "amplitude", "freq_hz", "duration_s")
@@ -132,10 +144,11 @@ class LayoutConfig:
     robot_base_pos: tuple[float, float, float]
     bin_center_xy: tuple[float, float]
     tray_center_xy: tuple[float, float]
+    view_pos: tuple[float, float, float]
     table_height: float
 
     def __post_init__(self):
-        for n in ("robot_base_pos", "bin_center_xy", "tray_center_xy"):
+        for n in ("robot_base_pos", "bin_center_xy", "tray_center_xy", "view_pos"):
             object.__setattr__(self, n, tuple(float(x) for x in getattr(self, n)))
 
 
@@ -155,6 +168,155 @@ class SimConfig:
 
 
 @dataclass(frozen=True)
+class MotionConfig:
+    max_joint_vel: tuple[float, ...]
+    max_joint_acc: tuple[float, ...]
+    max_joint_acc_loaded: float
+    max_cart_vel: float
+    max_cart_acc: float
+    max_cart_acc_empty: float
+    cart_step: float
+    pregrasp_dist: float
+    approach_overtravel: float
+    lift_dist: float
+    lift_acc: float
+    lift_away: float
+    lift_away_rise: float
+    lift_sideways_gain: float
+    carry_acc_kg: float
+    carry_acc_min: float
+    carry_acc_max: float
+    clear_tray: float
+    clear_above_rim: float
+    place_clearance: float
+    retreat_dist: float
+    retreat_min: float
+    touch_start: float
+    touch_past: float
+    guard_force_n: float
+    touch_speed: float
+    probe_speed: float
+    probe_lag: float
+    probe_past: float
+    settle_after_move_s: float
+
+    def __post_init__(self):
+        object.__setattr__(self, "max_joint_vel", tuple(float(v) for v in self.max_joint_vel))
+        if len(self.max_joint_vel) != 7 or min(self.max_joint_vel) <= 0:
+            raise ValueError("max_joint_vel: need 7 positive values")
+        object.__setattr__(self, "max_joint_acc", tuple(float(v) for v in self.max_joint_acc))
+        if len(self.max_joint_acc) != 7 or min(self.max_joint_acc) <= 0:
+            raise ValueError("max_joint_acc: need 7 positive values")
+        _positive(self, "max_joint_acc_loaded", "max_cart_vel", "max_cart_acc",
+                  "max_cart_acc_empty", "cart_step", "pregrasp_dist", "lift_dist", "retreat_dist", "probe_speed", "probe_lag")
+
+
+@dataclass(frozen=True)
+class TimingConfig:
+    capture_s: float
+    plan_s: float
+    vacuum_build_s: float
+    release_s: float
+    verify_s: float
+
+
+@dataclass(frozen=True)
+class SuctionConfig:
+    lip_points: int
+    gap_ok: float
+    gap_max: float
+    contact_dist: float
+    margin: float
+    travel: float
+    curve_radius_min: float
+    curve_limit_q: float
+    pull_force_n: float
+    peel_lever_ratio: float
+    shear_friction: float
+    bellows_timeconst: float
+    break_filter_s: float
+    vacuum_kpa: float
+    sealed_threshold_kpa: float
+    lost_threshold_kpa: float
+    lost_debounce_polls: int
+    sensor_noise_kpa: float
+
+    def __post_init__(self):
+        _positive(self, "lip_points", "gap_max", "contact_dist", "travel", "curve_radius_min", "pull_force_n",
+                  "vacuum_kpa", "sealed_threshold_kpa")
+        if not 0 < self.curve_limit_q <= 1:
+            raise ValueError("curve_limit_q: must be in (0, 1]")
+        if not 0 <= self.gap_ok < self.gap_max:
+            raise ValueError(f"gap_ok: need 0 <= gap_ok < gap_max, got {self.gap_ok}, {self.gap_max}")
+        if self.sealed_threshold_kpa >= self.vacuum_kpa:
+            raise ValueError("sealed_threshold_kpa: must be below vacuum_kpa")
+        if not 0 < self.lost_threshold_kpa <= self.sealed_threshold_kpa:
+            raise ValueError("lost_threshold_kpa: need 0 < lost_threshold_kpa <= sealed_threshold_kpa")
+
+
+@dataclass(frozen=True)
+class PerceptionConfig:
+    smooth_sigmas: float
+    smooth_tol_min: float
+    smooth_reach: int
+    cell: float
+    min_part_height: float
+    wall_margin: float
+    max_slope: float
+    crease_deg: float
+    groove_width: float
+    groove_depth: float
+    min_surface_mm2: float
+    empty_mm2: float
+
+    def __post_init__(self):
+        _positive(self, "cell", "min_part_height", "max_slope", "crease_deg", "min_surface_mm2", "empty_mm2")
+
+
+@dataclass(frozen=True)
+class PlannerConfig:
+    candidate_step: float
+    edge_margin: float
+    max_tilt_deg: float
+    wall_clearance: float
+    obstacle_height: float
+    obstacle_clearance: float
+    flat_drop: float
+    per_surface: int
+    w_height: float
+    w_seal: float
+    w_wall: float
+    w_center: float
+    w_crowd: float
+    oversize_margin: float
+    w_beside: float
+    beside_band: tuple[float, float]
+    crowd_reach: float
+    wall_touch: tuple[float, float]
+    flank_unseen: float
+    unseen_reach: float
+    safe_crowd: float
+    safe_room: float
+    safe_offset: float
+    safe_tilt_deg: float
+    wall_saturation: float
+
+    def __post_init__(self):
+        _positive(self, "candidate_step", "max_tilt_deg", "per_surface", "wall_saturation")
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    max_attempts: int
+    max_shakes: int
+    avoid_radius: float
+    changed_radius: float
+
+    def __post_init__(self):
+        _positive(self, "max_attempts")
+
+
+@dataclass(frozen=True)
 class Config:
     seed: int
     parts: PartsConfig
@@ -166,6 +328,12 @@ class Config:
     settle: SettleConfig
     layout: LayoutConfig
     sim: SimConfig
+    motion: MotionConfig
+    timing: TimingConfig
+    suction: SuctionConfig
+    perception: PerceptionConfig
+    planner: PlannerConfig
+    run: RunConfig
 
 
 def load_config(path: str | Path | None = None) -> Config:
@@ -187,4 +355,10 @@ def load_config(path: str | Path | None = None) -> Config:
         settle=SettleConfig(**raw["settle"]),
         layout=LayoutConfig(**raw["layout"]),
         sim=SimConfig(**raw["sim"]),
+        motion=MotionConfig(**raw["motion"]),
+        timing=TimingConfig(**raw["timing"]),
+        suction=SuctionConfig(**raw["suction"]),
+        perception=PerceptionConfig(**raw["perception"]),
+        planner=PlannerConfig(**raw["planner"]),
+        run=RunConfig(**raw["run"]),
     )

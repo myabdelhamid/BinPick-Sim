@@ -11,10 +11,16 @@ dependencies = [
     "pyyaml>=6",
     "pillow>=10",
     "imageio>=2.34",
+    "imageio-ffmpeg>=0.8.1",
+    "scipy>=1.11",
 ]
 
 [project.scripts]
 binpick-scene = "binpick.cli:scene_main"
+binpick-demo = "binpick.cli:demo_main"
+binpick-run = "binpick.cli:run_main"
+binpick-bench = "binpick.cli:bench_main"
+binpick-dashboard = "binpick.cli:dashboard_main"
 
 [dependency-groups]
 dev = ["pytest>=8"]

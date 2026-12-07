@@ -33,9 +33,10 @@ class Scene:
     slot_centers: np.ndarray
     cup_site: str = PREFIX + "cup_tip"
     cup_geom: str = PREFIX + "cup"
-    adhesion_actuator: str = "suction"
     shaker_actuators: tuple[str, str] = ("shaker_x", "shaker_y")
     bin_body: str = "bin"
+    sensor_rng: np.random.Generator = field(default_factory=lambda: np.random.default_rng(0))  # depth-camera noise
+    _cell: Scene | None = field(default=None, repr=False)
     arm_actuator_names: list[str] = field(default_factory=lambda: [f"{PREFIX}actuator{i}" for i in range(1, 8)])
 
     def bin_inner_bounds(self) -> tuple[np.ndarray, np.ndarray]:
@@ -47,6 +48,40 @@ class Scene:
         lo = np.array([c[0] - ix / 2, c[1] - iy / 2, c[2] + w])
         hi = np.array([c[0] + ix / 2, c[1] + iy / 2, c[2] + w + iz])
         return lo, hi
+
+    def empty_cell(self) -> Scene:
+        """The cell as the robot knows it (arm, bin, tray, no parts): for its own model calculations."""
+        if self._cell is None:
+            self._cell = build_scene(self.cfg, [])
+        return self._cell
+
+    def arm_inertia(self, q: np.ndarray) -> np.ndarray:
+        """(7, 7) joint-space inertia of arm and tool."""
+        c = self.empty_cell()
+        m, d = c.model, c.data
+        adr = [int(m.joint(j).qposadr[0]) for j in c.arm_joint_names]
+        dof = [int(m.joint(j).dofadr[0]) for j in c.arm_joint_names]
+        d.qpos[adr] = q
+        mujoco.mj_kinematics(m, d)
+        mujoco.mj_comPos(m, d)
+        mujoco.mj_crb(m, d)
+        M = np.zeros((m.nv, m.nv))
+        mujoco.mj_fullM(m, d, M)
+        return M[np.ix_(dof, dof)]
+
+    def arm_torque(self, q: np.ndarray, qd: np.ndarray, qdd: np.ndarray) -> np.ndarray:
+        """Motor torques that the arm with its empty tool needs for this motion (inertia, Coriolis, damping, tool weight)."""
+        M = self.arm_inertia(q)
+        c = self.empty_cell()
+        m, d = c.model, c.data
+        dof = [int(m.joint(j).dofadr[0]) for j in c.arm_joint_names]
+        d.qvel[:] = 0.0
+        d.qvel[dof] = qd
+        mujoco.mj_fwdPosition(m, d)
+        mujoco.mj_fwdVelocity(m, d)
+        tau = M @ qdd + d.qfrc_bias[dof] - d.qfrc_passive[dof]
+        d.qvel[:] = 0.0
+        return tau
 
     def park_arm(self) -> None:
         for j, a, q in zip(self.arm_joint_names, self.arm_actuator_names, PARK_Q):
@@ -79,6 +114,8 @@ def _add_panda(spec: mujoco.MjSpec, cfg: Config) -> None:
     arm = mujoco.MjSpec.from_file(str(PANDA_XML))
     for k in list(arm.keys):
         arm.delete(k)
+    for b in arm.bodies:  # the real Panda controller compensates the arm's own gravity
+        b.gravcomp = 1.0
     flange = arm.body("attachment")
     tool = flange.add_body(name="suction_tool")
     tl, cl, r = cfg.cup.tool_length, cfg.cup.length, cfg.cup.diameter / 2
@@ -86,14 +123,11 @@ def _add_panda(spec: mujoco.MjSpec, cfg: Config) -> None:
                   pos=[0, 0, tl / 2], rgba=[0.2, 0.2, 0.2, 1], mass=0.15)
     cup = tool.add_body(name="cup_body", pos=[0, 0, tl])
     cup.add_geom(name="cup", type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[r, cl / 2, 0],
-                 pos=[0, 0, cl / 2], rgba=[0.9, 0.5, 0.1, 1], mass=0.05)
+                 pos=[0, 0, cl / 2], rgba=[0.9, 0.5, 0.1, 1], mass=0.05,
+                 margin=cfg.suction.margin)
     cup.add_site(name="cup_tip", pos=[0, 0, cl], size=[0.003, 0, 0])
     frame = spec.worldbody.add_frame(pos=list(cfg.layout.robot_base_pos))
     spec.attach(arm, prefix=PREFIX, frame=frame)
-    act = spec.add_actuator(name="suction", target=PREFIX + "cup_body", trntype=mujoco.mjtTrn.mjTRN_BODY)
-    act.set_to_adhesion(gain=cfg.cup.rated_hold_kg * G)
-    act.ctrlrange = [0.0, 1.0]
-    act.ctrllimited = 1
 
 
 def _add_bin(spec: mujoco.MjSpec, cfg: Config) -> None:
@@ -168,6 +202,16 @@ def _add_parts(spec: mujoco.MjSpec, cfg: Config, parts: list[PartSpec]) -> None:
                       rgba=list(mat.rgba))
 
 
+def _add_grip_welds(spec: mujoco.MjSpec, cfg: Config, parts: list[PartSpec]) -> None:
+    """One inactive weld per part. The suction model activates it when the cup seals on that part
+    and breaks it when the load exceeds what the seal can hold (see sim/suction.py)."""
+    for p in parts:
+        eq = spec.add_equality(name=f"grip_{p.id}", type=mujoco.mjtEq.mjEQ_WELD, objtype=mujoco.mjtObj.mjOBJ_BODY,
+                               name1=PREFIX + "cup_body", name2=f"part_{p.id}")
+        eq.active = 0
+        eq.solref = [cfg.suction.bellows_timeconst, 1.0]
+
+
 def build_scene(cfg: Config, parts: list[PartSpec]) -> Scene:
     spec = mujoco.MjSpec()
     spec.modelname = "binpick_cell"
@@ -186,6 +230,7 @@ def build_scene(cfg: Config, parts: list[PartSpec]) -> Scene:
     _add_tray(spec, cfg)
     _add_cameras_and_lights(spec, cfg)
     _add_parts(spec, cfg, parts)
+    _add_grip_welds(spec, cfg, parts)
 
     model = spec.compile()
     data = mujoco.MjData(model)
